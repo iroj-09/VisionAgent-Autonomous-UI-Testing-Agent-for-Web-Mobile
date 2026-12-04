@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VisionAgent</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --fg:#14171f; --muted:#667085; --line:#e3e6ec; --accent:#2563eb; --bad:#dc2626; --good:#16a34a; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0f1115; --card:#181b22; --fg:#e8eaf0; --muted:#8b93a7; --line:#2a2f3a; --accent:#5b8def; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.45 system-ui, sans-serif; }
+  header { padding:14px 20px; border-bottom:1px solid var(--line); display:flex; align-items:center; gap:12px; }
+  header h1 { font-size:16px; margin:0; }
+  .pill { font-size:12px; padding:2px 10px; border-radius:99px; border:1px solid var(--line); color:var(--muted); }
+  .pill.running { color:var(--good); border-color:var(--good); }
+  main { display:grid; grid-template-columns:340px 1fr 360px; gap:16px; padding:16px; align-items:start; }
+  @media (max-width:1000px) { main { grid-template-columns:1fr; } }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; }
+  label { display:block; font-size:12px; color:var(--muted); margin:10px 0 4px; }
+  input, select, textarea { width:100%; padding:7px 9px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); font:inherit; }
+  textarea { min-height:70px; resize:vertical; }
+  .actions { display:flex; flex-wrap:wrap; gap:4px 12px; }
+  .actions label { display:inline-flex; gap:4px; align-items:center; margin:0; color:var(--fg); }
+  .actions input { width:auto; }
+  .btns { display:flex; gap:8px; margin-top:14px; }
+  button { padding:8px 14px; border-radius:6px; border:1px solid var(--line); background:var(--card); color:var(--fg); cursor:pointer; font:inherit; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button:disabled { opacity:.5; cursor:default; }
+  #mirror { display:flex; justify-content:center; background:#000; border-radius:8px; min-height:300px; align-items:center; }
+  #mirror img { max-width:100%; max-height:75vh; display:block; }
+  #mirror .empty { color:#777; padding:40px; }
+  #log { max-height:75vh; overflow:auto; font-size:13px; }
+  .ev { padding:6px 0; border-bottom:1px solid var(--line); }
+  .ev.blocked { color:var(--bad); }
+  .ev.thought { color:var(--muted); font-style:italic; }
+  .ev.result { font-weight:600; }
+  .tag { font:12px ui-monospace, monospace; background:var(--bg); padding:1px 6px; border-radius:4px; }
+  .hide { display:none; }
+</style>
+</head>
+<body>
+<header><h1>VisionAgent</h1><span id="state" class="pill">idle</span><span id="conn" class="pill">connecting…</span></header>
+<main>
+  <section class="card">
+    <label>Target</label>
+    <select id="target"><option value="web">Web (Playwright)</option><option value="android">Android (ADB)</option><option value="mock">Mock (demo)</option></select>
+    <div id="webOpts">
+      <label>Start URL</label><input id="url" placeholder="https://example.com">
+      <label>Allowed domains (comma separated; default = start URL's domain)</label><input id="domains" placeholder="example.com, api.example.com">
+    </div>
+    <div id="androidOpts" class="hide">
+      <label>Device serial (optional)</label><input id="serial" placeholder="emulator-5554">
+      <label>App package (optional)</label><input id="package" placeholder="com.example.app">
+    </div>
+    <label>Test goal</label><textarea id="goal" placeholder="Sign up with a test email and verify the welcome screen appears"></textarea>
+    <label>Max steps</label><input id="maxSteps" type="number" value="40" min="1" max="200">
+    <label>Allowed actions</label><div class="actions" id="actions"></div>
+    <div class="btns"><button class="primary" id="start">Start run</button><button id="stop" disabled>Stop</button></div>
+  </section>
+  <section class="card"><div id="mirror"><div class="empty">Live mirror — start a run</div></div></section>
+  <section class="card"><div id="log"></div></section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function log(cls, html) { const d = document.createElement('div'); d.className = 'ev ' + cls; d.innerHTML = html; $('log').prepend(d); }
+
+fetch('/api/config').then(r => r.json()).then(c => {
+  $('actions').innerHTML = c.actions.map(a =>
+    `<label><input type="checkbox" value="${a}" checked ${['done','report_issue'].includes(a) ? 'disabled' : ''}>${a}</label>`).join('');
+});
+$('target').onchange = () => {
+  $('webOpts').classList.toggle('hide', $('target').value !== 'web');
+  $('androidOpts').classList.toggle('hide', $('target').value !== 'android');
+};
+
+function setState(s) {
+  $('state').textContent = s; $('state').className = 'pill ' + (s === 'running' ? 'running' : '');
+  $('start').disabled = s === 'running'; $('stop').disabled = s !== 'running';
+}
+
+function connect() {
+  const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+  ws.onopen = () => { $('conn').textContent = 'connected'; };
+  ws.onclose = () => { $('conn').textContent = 'reconnecting…'; setTimeout(connect, 1500); };
+  ws.onmessage = m => {
+    const e = JSON.parse(m.data);
+    if (e.type === 'frame') {
+      $('mirror').innerHTML = '<img alt="live device mirror" src="data:image/jpeg;base64,' + e.image + '">';
+    } else if (e.type === 'status') {
+      setState(e.state);
+      if (e.state === 'running' && e.run_id) $('log').innerHTML = '';
+    } else if (e.type === 'action') {
+      log(e.allowed ? 'action' : 'blocked',
+        `<span class="tag">${esc(e.name)}</span> ${esc(JSON.stringify(e.args))}` + (e.allowed ? '' : ` — blocked: ${esc(e.reason)}`));
+    } else if (e.type === 'thought') {
+      log('thought', esc(e.text));
+    } else if (e.type === 'error') {
+      log('blocked', esc(e.message));
+    } else if (e.type === 'result') {
+      const issues = e.issues.map(i => `<div>• [${esc(i.severity)}] ${esc(i.description)}</div>`).join('');
+      log('result', `${e.success ? '✅ PASS' : '❌ FAIL'} — ${e.steps} steps, ${e.duration_s}s<br>${esc(e.summary)}${issues}`);
+    }
+  };
+}
+connect();
+
+$('start').onclick = async () => {
+  const actions = [...document.querySelectorAll('#actions input')].filter(i => i.checked || i.disabled).map(i => i.value);
+  const body = {
+    target: $('target').value, goal: $('goal').value.trim(), url: $('url').value.trim() || null,
+    serial: $('serial').value.trim() || null, package: $('package').value.trim() || null,
+    allowed_domains: $('domains').value.split(',').map(s => s.trim()).filter(Boolean),
+    allowed_actions: actions, max_steps: +$('maxSteps').value || 40,
+  };
+  if (!body.goal) return alert('Enter a test goal');
+  const r = await fetch('/api/run', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) });
+  if (!r.ok) alert((await r.json()).detail || 'Failed to start');
+};
+$('stop').onclick = () => fetch('/api/stop', { method: 'POST' });
+</script>
+</body>
+</html>
